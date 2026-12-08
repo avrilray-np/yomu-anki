@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="112" fill="#22333B"/>
+  <rect x="44" y="44" width="424" height="424" rx="88" fill="#FAF7F2"/>
+  <path d="M128 118h256v276H128z" fill="none" stroke="#22333B" stroke-width="18" stroke-linejoin="round"/>
+  <path d="M168 118v276" stroke="#C84B31" stroke-width="14"/>
+  <text x="275" y="280" text-anchor="middle" font-family="Hiragino Mincho ProN, Yu Mincho, serif" font-size="148" font-weight="700" fill="#22333B">読</text>
+  <circle cx="372" cy="144" r="24" fill="#C84B31"/>
+</svg>
