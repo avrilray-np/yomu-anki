@@ -484,6 +484,8 @@ export function tokenizeNovelText(
         reading: bestMatch.entry.reading,
         pos: bestMatch.entry.pos,
         meaning: bestMatch.entry.meaning,
+        originWord: bestMatch.entry.originWord,
+        originLang: bestMatch.entry.originLang,
         isWord: !isPart,
         isParticleOrAux: isPart,
         deinflectionChain:

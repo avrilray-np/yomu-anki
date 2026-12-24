@@ -27,6 +27,10 @@ export interface VocabCard {
   meaning: string;
   /** Personal notes (example sentences from novels, nuance, etc.) */
   notes: string;
+  /** Loanword source spelling, e.g. ransel, Arbeit */
+  originWord?: string;
+  /** Concise loanword origin language tag, e.g. 英, 德, 荷 */
+  originLang?: string;
   /** Theme deck IDs this word belongs to */
   deckIds: string[];
   /** Spaced repetition scheduling data */
@@ -49,6 +53,8 @@ export interface DictEntry {
   reading: string;
   pos: string;
   meaning: string;
+  originWord?: string;
+  originLang?: string;
   source?: 'offline' | 'ai';
 }
 
@@ -58,20 +64,57 @@ export interface NovelToken {
   reading?: string;
   pos?: string;
   meaning?: string;
+  originWord?: string;
+  originLang?: string;
   isWord: boolean;
   isParticleOrAux?: boolean;
   deinflectionChain?: string[];
 }
 
+export type AiProviderKey = 'deepseek' | 'openai' | 'gemini' | 'custom';
+
+export interface AiProviderProfile {
+  apiBase: string;
+  apiKey: string;
+  model: string;
+}
+
 export interface AppSettings {
   defaultDeckId: string;
-  supabaseUrl: string;
-  supabaseAnonKey: string;
+  /** Optional custom sync endpoint origin; blank = same-origin /api/sync */
+  syncApiUrl: string;
+  /** Personal sync passcode matching Worker secret SYNC_TOKEN */
+  syncPasscode: string;
+  /** Automatically sync in background after edits when syncPasscode is set */
+  autoSync: boolean;
   lastSyncedAt?: number;
+  preferencesUpdatedAt?: number;
+  aiProvider?: AiProviderKey;
+  aiProfiles?: Partial<Record<AiProviderKey, AiProviderProfile>>;
   aiApiBase: string;
   aiApiKey: string;
   aiModel: string;
   showFuriganaInReview: boolean;
+}
+
+export interface SyncPreferences {
+  defaultDeckId: string;
+  showFuriganaInReview: boolean;
+  updatedAt: number;
+}
+
+export interface LookupHistoryItem {
+  /** Deduplication key: `${word}\t${reading}` */
+  key: string;
+  word: string;
+  reading: string;
+  pos: string;
+  meaning: string;
+  originWord?: string;
+  originLang?: string;
+  surface?: string;
+  reasons?: string[];
+  queriedAt: number;
 }
 
 export type ReviewRating = 'again' | 'hard' | 'good' | 'easy';

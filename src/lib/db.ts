@@ -1,5 +1,7 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
-import type { AppSettings, Deck, VocabCard } from '../types';
+import type { AppSettings, Deck, LookupHistoryItem, VocabCard } from '../types';
+import { MAX_LOOKUP_HISTORY } from './lookupHistory';
+import { normalizeAiSettings } from './aiProviders';
 
 export interface Tombstone {
   id: string;
@@ -23,7 +25,7 @@ interface YomuDB extends DBSchema {
   };
   meta: {
     key: string;
-    value: { key: string; value: AppSettings };
+    value: { key: string; value: unknown };
   };
 }
 
@@ -34,8 +36,10 @@ export const DEFAULT_DECK_ID = 'deck-general';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   defaultDeckId: DEFAULT_DECK_ID,
-  supabaseUrl: '',
-  supabaseAnonKey: '',
+  syncApiUrl: '',
+  syncPasscode: '',
+  autoSync: true,
+  preferencesUpdatedAt: 0,
   aiApiBase: 'https://api.openai.com/v1',
   aiApiKey: '',
   aiModel: 'gpt-4o-mini',
@@ -71,18 +75,19 @@ export async function ensureInitialData(): Promise<{
   decks: Deck[];
   cards: VocabCard[];
   settings: AppSettings;
+  lookupHistory: LookupHistoryItem[];
 }> {
   const db = await getDB();
   let decks = await db.getAll('decks');
   if (decks.length === 0) {
-    const now = Date.now();
     const defaultDeck: Deck = {
       id: DEFAULT_DECK_ID,
       name: '默认小说生词',
       description: '读日语小说时随手收录的生词',
       color: '#C84B31',
-      createdAt: now,
-      updatedAt: now,
+      // Use 0 so an explicit cloud deletion tombstone from another device takes precedence on first sync
+      createdAt: 0,
+      updatedAt: 0,
     };
     await db.put('decks', defaultDeck);
     decks = [defaultDeck];
@@ -90,16 +95,22 @@ export async function ensureInitialData(): Promise<{
 
   const cards = await db.getAll('cards');
   const metaRow = await db.get('meta', 'settings');
-  const settings: AppSettings = {
+  const settings: AppSettings = normalizeAiSettings({
     ...DEFAULT_SETTINGS,
-    ...(metaRow?.value ?? {}),
-  };
+    ...((metaRow?.value as Partial<AppSettings> | undefined) ?? {}),
+  });
 
   if (!decks.some((d) => d.id === settings.defaultDeckId)) {
     settings.defaultDeckId = decks[0].id;
   }
 
-  return { decks, cards, settings };
+  const historyRow = await db.get('meta', 'lookupHistory');
+  const rawHistory = Array.isArray(historyRow?.value)
+    ? (historyRow.value as LookupHistoryItem[])
+    : [];
+  const lookupHistory = rawHistory.slice(0, MAX_LOOKUP_HISTORY);
+
+  return { decks, cards, settings, lookupHistory };
 }
 
 export async function saveDeck(deck: Deck): Promise<void> {
@@ -163,6 +174,14 @@ export async function deleteCard(cardId: string): Promise<void> {
 export async function saveSettings(settings: AppSettings): Promise<void> {
   const db = await getDB();
   await db.put('meta', { key: 'settings', value: settings });
+}
+
+export async function saveLookupHistory(history: LookupHistoryItem[]): Promise<void> {
+  const db = await getDB();
+  await db.put('meta', {
+    key: 'lookupHistory',
+    value: history.slice(0, MAX_LOOKUP_HISTORY),
+  });
 }
 
 export async function getTombstones(): Promise<Tombstone[]> {

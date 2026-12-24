@@ -6,10 +6,27 @@
     -webkit-tap-highlight-color: transparent;
   }
 
+  html,
   body {
+    height: 100%;
+    overflow: hidden;
     background-color: #FAF7F2;
     color: #1F2421;
-    overscroll-behavior-y: contain;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+  }
+
+  #root {
+    height: 100%;
+  }
+
+  /* Prevent iOS/mobile touch browsers from auto-zooming on inputs/selects smaller than 16px */
+  @media (max-width: 639px), (pointer: coarse) {
+    input:not([type='checkbox']):not([type='radio']),
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
   }
 }
 

@@ -1,18 +1,25 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Check,
   Cloud,
-  Copy,
   Database,
   Download,
+  Eye,
+  EyeOff,
   RefreshCw,
-  Smartphone,
   Sparkles,
   Upload,
 } from 'lucide-react';
-import type { AppSettings, Deck, VocabCard } from '../types';
+import type { AiProviderKey, AppSettings, Deck, VocabCard } from '../types';
 import { exportAsCsv, exportAsJson } from '../lib/db';
-import { SUPABASE_SETUP_SQL, syncWithSupabase } from '../lib/supabaseSync';
+import type { SyncSummary } from '../lib/cloudflareSync';
+import { checkForPwaUpdate } from '../lib/pwaUpdate';
+import {
+  AI_PROVIDERS,
+  getProviderProfile,
+  normalizeAiSettings,
+  switchAiProvider,
+  updateActiveAiProfile,
+} from '../lib/aiProviders';
 
 interface SettingsViewProps {
   dictCount: number;
@@ -21,8 +28,12 @@ interface SettingsViewProps {
   settings: AppSettings;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onImportBackup: (decks: Deck[], cards: VocabCard[]) => Promise<void>;
-  onAfterSync: () => Promise<void>;
+  onSyncNow: (overrideSettings?: AppSettings) => Promise<SyncSummary>;
 }
+
+const MASK_STYLE: React.CSSProperties = {
+  WebkitTextSecurity: 'disc',
+} as React.CSSProperties;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   dictCount,
@@ -31,47 +42,122 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdateSettings,
   onImportBackup,
-  onAfterSync,
+  onSyncNow,
 }) => {
-  const [form, setForm] = useState<AppSettings>(settings);
-  const [savedNotice, setSavedNotice] = useState(false);
+  const [form, setForm] = useState<AppSettings>(() =>
+    normalizeAiSettings(settings)
+  );
+  const [savedChip, setSavedChip] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncStatus, setSyncStatus] = useState('');
-  const [copiedSql, setCopiedSql] = useState(false);
-  const [showSql, setShowSql] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState('');
+  const [showAdvancedSync, setShowAdvancedSync] = useState(false);
+  const [showPasscode, setShowPasscode] = useState(false);
+  const [showAiKey, setShowAiKey] = useState(false);
+
+  const formRef = useRef<AppSettings>(form);
+  const onUpdateSettingsRef = useRef(onUpdateSettings);
+  onUpdateSettingsRef.current = onUpdateSettings;
+  const saveTimerRef = useRef<number | null>(null);
+  const savedNoticeTimerRef = useRef<number | null>(null);
+  const hasPendingSaveRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    await onUpdateSettings(form);
-    setSavedNotice(true);
-    setTimeout(() => setSavedNotice(false), 2000);
-  };
+  const flashSavedChip = useCallback(() => {
+    setSavedChip(true);
+    if (savedNoticeTimerRef.current !== null) {
+      window.clearTimeout(savedNoticeTimerRef.current);
+    }
+    savedNoticeTimerRef.current = window.setTimeout(() => {
+      setSavedChip(false);
+      savedNoticeTimerRef.current = null;
+    }, 1500);
+  }, []);
+
+  const persistSettings = useCallback(
+    (next: AppSettings, immediate = false) => {
+      formRef.current = next;
+      setForm(next);
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+
+      if (immediate) {
+        hasPendingSaveRef.current = false;
+        void onUpdateSettingsRef.current(next).then(flashSavedChip);
+        return;
+      }
+
+      hasPendingSaveRef.current = true;
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        hasPendingSaveRef.current = false;
+        void onUpdateSettingsRef.current(formRef.current).then(flashSavedChip);
+      }, 300);
+    },
+    [flashSavedChip]
+  );
+
+  const flushPendingSave = useCallback(() => {
+    if (!hasPendingSaveRef.current) return;
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    hasPendingSaveRef.current = false;
+    void onUpdateSettingsRef.current(formRef.current);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      flushPendingSave();
+      if (savedNoticeTimerRef.current !== null) {
+        window.clearTimeout(savedNoticeTimerRef.current);
+      }
+    };
+  }, [flushPendingSave]);
+
+  // Keep synced metadata & remote preferences fresh without overwriting local key edits
+  useEffect(() => {
+    setForm((prev) => {
+      const updated = {
+        ...prev,
+        defaultDeckId: settings.defaultDeckId,
+        showFuriganaInReview: settings.showFuriganaInReview,
+        preferencesUpdatedAt: settings.preferencesUpdatedAt,
+        lastSyncedAt: settings.lastSyncedAt,
+      };
+      formRef.current = updated;
+      return updated;
+    });
+  }, [
+    settings.defaultDeckId,
+    settings.showFuriganaInReview,
+    settings.preferencesUpdatedAt,
+    settings.lastSyncedAt,
+  ]);
 
   const handleSync = async () => {
     setSyncing(true);
     setSyncStatus('');
     try {
-      await onUpdateSettings(form);
-      const summary = await syncWithSupabase(form);
-      const nextSettings = { ...form, lastSyncedAt: summary.syncedAt };
-      setForm(nextSettings);
-      await onUpdateSettings(nextSettings);
-      await onAfterSync();
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      hasPendingSaveRef.current = false;
+      await onUpdateSettingsRef.current(formRef.current);
+      const summary = await onSyncNow(formRef.current);
       setSyncStatus(
-        `同步成功：共 ${summary.decksCount} 个词库，${summary.cardsCount} 个单词`
+        `同步成功：${summary.decksCount} 个词库，${summary.cardsCount} 个单词，${summary.historyCount} 条查询记录`
       );
     } catch (err) {
       setSyncStatus(err instanceof Error ? err.message : '同步失败');
     } finally {
       setSyncing(false);
     }
-  };
-
-  const handleCopySql = async () => {
-    await navigator.clipboard.writeText(SUPABASE_SETUP_SQL);
-    setCopiedSql(true);
-    setTimeout(() => setCopiedSql(false), 2000);
   };
 
   const downloadFile = (content: string, filename: string, mime: string) => {
@@ -109,106 +195,164 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const activeProvider: AiProviderKey = form.aiProvider ?? 'deepseek';
+
   return (
-    <form onSubmit={handleSave} className="space-y-4 pb-6">
-      {/* Offline Dictionary & Local Storage Status */}
-      <div className="rounded-2xl bg-white border border-stone-200/90 p-4 space-y-2">
-        <div className="flex items-center gap-2 text-sm font-bold text-[#1F2421]">
-          <Database className="w-4 h-4 text-[#C84B31]" />
-          本地词库与存储状态
+    <div className="space-y-4 pb-6">
+      {/* Offline Dictionary, Build Version & Local Storage Status */}
+      <div className="rounded-2xl bg-white border border-stone-200/90 p-4 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-[#1F2421]">
+            <Database className="w-4 h-4 text-[#C84B31]" />
+            词库状态
+            <span className="text-[11px] font-normal text-stone-400">
+              v{__APP_VERSION__}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={checkingUpdate}
+            onClick={async () => {
+              setCheckingUpdate(true);
+              setUpdateNotice('');
+              try {
+                const res = await checkForPwaUpdate();
+                if (res === 'updated') {
+                  setUpdateNotice('发现新版本，正在更新...');
+                } else if (res === 'up-to-date') {
+                  setUpdateNotice('已是最新版本');
+                } else {
+                  setUpdateNotice('当前环境不支持在线检查');
+                }
+              } catch {
+                setUpdateNotice('检查更新失败，请重试');
+              } finally {
+                setCheckingUpdate(false);
+              }
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 text-[11px] font-medium text-stone-600 hover:bg-stone-50 active:scale-95 transition disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${checkingUpdate ? 'animate-spin' : ''}`} />
+            {checkingUpdate ? '检查中' : '检查更新'}
+          </button>
         </div>
         <p className="text-xs text-stone-600 leading-relaxed">
-          • 离线日汉词典已内置：<strong>{dictCount.toLocaleString()}</strong> 词条（支持断网秒查）<br />
-          • 本地已收录：<strong>{cards.length}</strong> 个生词，分布在{' '}
-          <strong>{decks.length}</strong> 个主题词库
+          已收录 <strong>{cards.length}</strong> 词 ·{' '}
+          <strong>{decks.length}</strong> 个词库 · 离线词典{' '}
+          <strong>{dictCount.toLocaleString()}</strong> 词
         </p>
+        {updateNotice && (
+          <p className="text-[11px] text-stone-500">{updateNotice}</p>
+        )}
       </div>
 
-      {/* Supabase Cloud Sync */}
+      {/* Cloudflare D1 Cloud Sync */}
       <div className="rounded-2xl bg-white border border-stone-200/90 p-4 space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-sm font-bold text-[#1F2421]">
             <Cloud className="w-4 h-4 text-emerald-600" />
-            Supabase 云同步（可选）
+            云端同步
+            {savedChip && (
+              <span className="text-[11px] font-normal text-emerald-600">
+                已自动保存
+              </span>
+            )}
           </div>
           <button
             type="button"
-            onClick={() => setShowSql((v) => !v)}
-            className="text-xs text-[#C84B31] font-medium hover:underline"
+            onClick={() => setShowAdvancedSync((v) => !v)}
+            className="text-xs text-stone-500 hover:text-stone-800"
           >
-            {showSql ? '收起建表 SQL' : '查看建表 SQL'}
+            {showAdvancedSync ? '收起' : '高级'}
           </button>
         </div>
-
-        <p className="text-xs text-stone-500 leading-relaxed">
-          平时数据直接保存在手机浏览器本地；填入你自己的 Supabase 项目配置后，可随时在手机和电脑之间双向合并同步。
-        </p>
-
-        {showSql && (
-          <div className="rounded-xl bg-stone-900 text-stone-100 p-3 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] text-stone-400">
-                粘贴到 Supabase → SQL Editor 运行一次即可
-              </span>
-              <button
-                type="button"
-                onClick={handleCopySql}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/10 hover:bg-white/20 text-[11px]"
-              >
-                {copiedSql ? (
-                  <>
-                    <Check className="w-3 h-3 text-emerald-400" />
-                    已复制
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3 h-3" />
-                    复制 SQL
-                  </>
-                )}
-              </button>
-            </div>
-            <pre className="text-[11px] overflow-x-auto leading-relaxed text-stone-200">
-              {SUPABASE_SETUP_SQL}
-            </pre>
-          </div>
-        )}
 
         <div className="space-y-2.5">
           <div>
             <label className="block text-xs font-medium text-stone-500 mb-1">
-              Project URL
+              个人同步口令
             </label>
-            <input
-              type="url"
-              value={form.supabaseUrl}
-              onChange={(e) =>
-                setForm({ ...form, supabaseUrl: e.target.value })
-              }
-              placeholder="https://xxxx.supabase.co"
-              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
-            />
+            <div className="relative">
+              <input
+                type="text"
+                name="yomu-sync-token"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
+                data-1p-ignore="true"
+                data-lpignore="true"
+                style={showPasscode ? undefined : MASK_STYLE}
+                value={form.syncPasscode}
+                onChange={(e) =>
+                  persistSettings({
+                    ...formRef.current,
+                    syncPasscode: e.target.value,
+                  })
+                }
+                onBlur={flushPendingSave}
+                placeholder="输入口令..."
+                className="w-full rounded-xl border border-stone-300 pl-3 pr-9 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPasscode((v) => !v)}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700"
+                aria-label={showPasscode ? '隐藏口令' : '显示口令'}
+              >
+                {showPasscode ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Eye className="w-3.5 h-3.5" />
+                )}
+              </button>
+            </div>
           </div>
-          <div>
-            <label className="block text-xs font-medium text-stone-500 mb-1">
-              Anon / Publishable Key
-            </label>
+
+          <label className="inline-flex items-center gap-2 text-xs text-stone-700 cursor-pointer">
             <input
-              type="password"
-              value={form.supabaseAnonKey}
+              type="checkbox"
+              checked={form.autoSync}
               onChange={(e) =>
-                setForm({ ...form, supabaseAnonKey: e.target.value })
+                persistSettings(
+                  { ...formRef.current, autoSync: e.target.checked },
+                  true
+                )
               }
-              placeholder="eyJhbGciOi..."
-              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
+              className="rounded accent-[#C84B31]"
             />
-          </div>
+            自动后台同步
+          </label>
+
+          {showAdvancedSync && (
+            <div>
+              <label className="block text-xs font-medium text-stone-500 mb-1">
+                同步服务地址
+              </label>
+              <input
+                type="url"
+                autoComplete="off"
+                value={form.syncApiUrl}
+                onChange={(e) =>
+                  persistSettings({
+                    ...formRef.current,
+                    syncApiUrl: e.target.value,
+                  })
+                }
+                onBlur={flushPendingSave}
+                placeholder="https://yomu-anki.<your-subdomain>.workers.dev"
+                className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
+              />
+            </div>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-1">
           <span className="text-[11px] text-stone-400">
-            {form.lastSyncedAt
-              ? `上次同步：${new Date(form.lastSyncedAt).toLocaleString('zh-CN')}`
+            {settings.lastSyncedAt || form.lastSyncedAt
+              ? `上次同步：${new Date(
+                  (settings.lastSyncedAt ?? form.lastSyncedAt)!
+                ).toLocaleString('zh-CN')}`
               : '尚未同步过'}
           </span>
           <button
@@ -223,81 +367,124 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {syncStatus && (
-          <p className="text-xs rounded-xl px-3 py-2 bg-stone-100 text-stone-700">
+          <p className="text-xs rounded-xl px-3 py-2 bg-stone-100 text-stone-700 break-words [overflow-wrap:anywhere]">
             {syncStatus}
           </p>
         )}
       </div>
 
-      {/* AI Context Lookup Config */}
+      {/* AI Context Lookup Config (Per-provider isolated, auto-saved, autofill-resistant) */}
       <div className="rounded-2xl bg-white border border-stone-200/90 p-4 space-y-3">
-        <div className="flex items-center gap-2 text-sm font-bold text-[#1F2421]">
-          <Sparkles className="w-4 h-4 text-indigo-600" />
-          AI 语境解析配置（可选）
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-sm font-bold text-[#1F2421]">
+            <Sparkles className="w-4 h-4 text-indigo-600" />
+            AI 解析配置
+          </div>
+          {savedChip && (
+            <span className="text-[11px] text-emerald-600">已自动保存</span>
+          )}
         </div>
-        <p className="text-xs text-stone-500 leading-relaxed">
-          遇到离线词库没有的小说生僻词、拟声词，或想结合原句看当前语境释义时使用（支持 OpenAI / DeepSeek / Gemini 等 OpenAI 兼容接口，Key 仅保存在你的设备本地）。
-        </p>
 
-        <div className="flex flex-wrap gap-1.5">
-          {[
-            {
-              label: 'DeepSeek',
-              base: 'https://api.deepseek.com/v1',
-              model: 'deepseek-chat',
-            },
-            {
-              label: 'OpenAI',
-              base: 'https://api.openai.com/v1',
-              model: 'gpt-4o-mini',
-            },
-            {
-              label: 'Gemini 兼容',
-              base: 'https://generativelanguage.googleapis.com/v1beta/openai',
-              model: 'gemini-2.5-flash',
-            },
-          ].map((preset) => (
-            <button
-              key={preset.label}
-              type="button"
-              onClick={() =>
-                setForm({
-                  ...form,
-                  aiApiBase: preset.base,
-                  aiModel: preset.model,
-                })
-              }
-              className="px-2.5 py-1 rounded-lg bg-stone-100 hover:bg-stone-200 text-[11px] font-medium text-stone-700"
-            >
-              填入 {preset.label}
-            </button>
-          ))}
+        <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-stone-100">
+          {AI_PROVIDERS.map((provider) => {
+            const active = activeProvider === provider.key;
+            const hasKey = Boolean(
+              (active
+                ? form.aiApiKey
+                : getProviderProfile(form, provider.key).apiKey
+              ).trim()
+            );
+            return (
+              <button
+                key={provider.key}
+                type="button"
+                onClick={() => {
+                  setShowAiKey(false);
+                  persistSettings(switchAiProvider(formRef.current, provider.key), true);
+                }}
+                className={`inline-flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg text-xs font-medium transition ${
+                  active
+                    ? 'bg-white text-[#1F2421] shadow-2xs font-semibold'
+                    : 'text-stone-500 hover:text-stone-800'
+                }`}
+              >
+                <span className="truncate">{provider.label}</span>
+                {hasKey && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0"
+                    aria-label="已填写密钥"
+                  />
+                )}
+              </button>
+            );
+          })}
         </div>
 
         <div className="space-y-2.5">
-          <div>
-            <label className="block text-xs font-medium text-stone-500 mb-1">
-              API Base URL
-            </label>
-            <input
-              type="url"
-              value={form.aiApiBase}
-              onChange={(e) => setForm({ ...form, aiApiBase: e.target.value })}
-              className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
-            />
-          </div>
+          {activeProvider === 'custom' && (
+            <div>
+              <label className="block text-xs font-medium text-stone-500 mb-1">
+                API Base URL
+              </label>
+              <input
+                type="url"
+                autoComplete="off"
+                value={form.aiApiBase}
+                onChange={(e) =>
+                  persistSettings(
+                    updateActiveAiProfile(formRef.current, {
+                      apiBase: e.target.value,
+                    })
+                  )
+                }
+                onBlur={flushPendingSave}
+                placeholder="https://api.example.com/v1"
+                className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
+              />
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div>
               <label className="block text-xs font-medium text-stone-500 mb-1">
                 API Key
               </label>
-              <input
-                type="password"
-                value={form.aiApiKey}
-                onChange={(e) => setForm({ ...form, aiApiKey: e.target.value })}
-                placeholder="sk-..."
-                className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
-              />
+              <div className="relative">
+                <input
+                  type="text"
+                  name={`yomu-ai-key-${activeProvider}`}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  style={showAiKey ? undefined : MASK_STYLE}
+                  value={form.aiApiKey}
+                  onChange={(e) =>
+                    persistSettings(
+                      updateActiveAiProfile(formRef.current, {
+                        apiKey: e.target.value,
+                      })
+                    )
+                  }
+                  onBlur={flushPendingSave}
+                  placeholder="sk-..."
+                  className="w-full rounded-xl border border-stone-300 pl-3 pr-9 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowAiKey((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-stone-400 hover:text-stone-700"
+                  aria-label={showAiKey ? '隐藏密钥' : '显示密钥'}
+                >
+                  {showAiKey ? (
+                    <EyeOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Eye className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
             </div>
             <div>
               <label className="block text-xs font-medium text-stone-500 mb-1">
@@ -305,22 +492,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </label>
               <input
                 type="text"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 value={form.aiModel}
-                onChange={(e) => setForm({ ...form, aiModel: e.target.value })}
+                onChange={(e) =>
+                  persistSettings(
+                    updateActiveAiProfile(formRef.current, {
+                      model: e.target.value,
+                    })
+                  )
+                }
+                onBlur={flushPendingSave}
+                placeholder={activeProvider === 'custom' ? '模型 ID' : ''}
                 className="w-full rounded-xl border border-stone-300 px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
               />
             </div>
           </div>
         </div>
       </div>
-
-      {/* Save Settings Button */}
-      <button
-        type="submit"
-        className="w-full py-3 rounded-2xl bg-[#22333B] hover:bg-[#1b2930] text-white font-semibold text-sm shadow-xs active:scale-[0.99] transition"
-      >
-        {savedNotice ? '配置已保存 ✓' : '保存配置'}
-      </button>
 
       {/* Backup Export / Import */}
       <div className="rounded-2xl bg-white border border-stone-200/90 p-4 space-y-3">
@@ -371,19 +562,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           />
         </div>
       </div>
-
-      {/* Mobile PWA Guide */}
-      <div className="rounded-2xl bg-amber-50/70 border border-amber-200/80 p-4 space-y-1.5">
-        <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
-          <Smartphone className="w-4 h-4" />
-          手机安装为 PWA（离线像 App 一样使用）
-        </div>
-        <p className="text-xs text-amber-800/90 leading-relaxed">
-          • <strong>iPhone Safari</strong>：点底部「分享」图标 →「添加到主屏幕」。<br />
-          • <strong>Android Chrome / Edge</strong>：点右上角菜单 →「安装应用」或「添加到主屏幕」。<br />
-          安装后词典与所有生词会缓存在本机，坐地铁无网也能随时查词和刷卡片。
-        </p>
-      </div>
-    </form>
+    </div>
   );
 };

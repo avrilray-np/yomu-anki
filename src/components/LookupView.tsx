@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
@@ -9,59 +9,98 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import type { AppSettings, Deck, DictEntry, VocabCard } from '../types';
+import type {
+  AppSettings,
+  Deck,
+  DictEntry,
+  LookupHistoryItem,
+  VocabCard,
+} from '../types';
 import { offlineDict, type LookupMatch } from '../lib/dictionary';
-import { tokenizeNovelText, katakanaToHiragana } from '../lib/japanese';
+import {
+  analyzeNovelPassageWithAI,
+  type NovelAnalysisResult,
+} from '../lib/aiLookup';
+import {
+  tokenizeNovelText,
+  katakanaToHiragana,
+  isKanji,
+} from '../lib/japanese';
 import { speakJapanese } from '../lib/speech';
 import type { WordModalTarget } from './WordModal';
 
 interface LookupViewProps {
   dictReady: boolean;
-  dictCount: number;
   cards: VocabCard[];
   decks: Deck[];
   settings: AppSettings;
-  onSelectDefaultDeck: (deckId: string) => void;
+  query: string;
+  onQueryChange: (next: string) => void;
+  lookupHistory: LookupHistoryItem[];
+  onRecordHistory: (
+    item: Omit<LookupHistoryItem, 'key' | 'queriedAt'> & { queriedAt?: number }
+  ) => void;
   onOpenWordModal: (target: WordModalTarget) => void;
 }
 
-const SAMPLE_NOVEL_TEXT = `雨の夜、古い洋館の廊下を静かに歩いていた彼女は、ふと奇妙な足音を聞いた。振り向くと、誰もいないはずの階段の奥に、淡い光が揺らめいていた。`;
-
 export const LookupView: React.FC<LookupViewProps> = ({
   dictReady,
-  dictCount,
   cards,
   decks,
   settings,
-  onSelectDefaultDeck,
+  query,
+  onQueryChange,
+  lookupHistory,
+  onRecordHistory,
   onOpenWordModal,
 }) => {
   const [mode, setMode] = useState<'word' | 'novel'>('word');
-  const [query, setQuery] = useState('');
   const [novelText, setNovelText] = useState('');
   const [showParticles, setShowParticles] = useState(true);
+  const [novelAnalysis, setNovelAnalysis] = useState<NovelAnalysisResult | null>(
+    null
+  );
+  const [novelAiLoading, setNovelAiLoading] = useState(false);
+  const [novelAiError, setNovelAiError] = useState('');
+  const novelAiReqIdRef = useRef(0);
 
   const deckMap = useMemo(
     () => new Map(decks.map((d) => [d.id, d])),
     [decks]
   );
 
-  // Global lookup map: word / reading -> VocabCard
+  // Global lookup index: separate exact word/reading maps so homophone kanji (e.g. 橋 vs 箸) don't collide
   const savedCardIndex = useMemo(() => {
-    const map = new Map<string, VocabCard>();
+    const byWord = new Map<string, VocabCard>();
+    const byWordAndReading = new Map<string, VocabCard>();
+    const byReading = new Map<string, VocabCard>();
     for (const c of cards) {
-      if (c.word && !map.has(c.word)) map.set(c.word, c);
+      if (c.word && !byWord.has(c.word)) byWord.set(c.word, c);
       const hira = katakanaToHiragana(c.reading);
-      if (hira && !map.has(hira)) map.set(hira, c);
+      if (c.word && hira) {
+        const wrKey = `${c.word}\t${hira}`;
+        if (!byWordAndReading.has(wrKey)) byWordAndReading.set(wrKey, c);
+      }
+      if (hira && !byReading.has(hira)) byReading.set(hira, c);
     }
-    return map;
+    return { byWord, byWordAndReading, byReading };
   }, [cards]);
 
   const findSavedCard = (word: string, reading?: string): VocabCard | undefined => {
-    return (
-      savedCardIndex.get(word) ||
-      (reading ? savedCardIndex.get(katakanaToHiragana(reading)) : undefined)
-    );
+    const hira = reading ? katakanaToHiragana(reading) : '';
+    if (word && hira) {
+      const exact = savedCardIndex.byWordAndReading.get(`${word}\t${hira}`);
+      if (exact) return exact;
+    }
+    const wordHit = savedCardIndex.byWord.get(word);
+    if (wordHit) return wordHit;
+
+    // Only fall back to reading lookup if the target word has no kanji (kana-only word)
+    const hasAnyKanji = [...word].some(isKanji);
+    if (!hasAnyKanji && hira) {
+      return savedCardIndex.byReading.get(hira);
+    }
+    return undefined;
   };
 
   // Word search results (offline dict + user custom saved cards)
@@ -171,59 +210,199 @@ export const LookupView: React.FC<LookupViewProps> = ({
       },
       surface: text,
       contextSentence,
+      recordInHistory: true,
+      autoAiLookup: !existing && Boolean(settings.aiApiKey.trim()),
     });
+  };
+
+  const resetNovelAiState = () => {
+    novelAiReqIdRef.current += 1;
+    setNovelAiLoading(false);
+    setNovelAnalysis(null);
+    setNovelAiError('');
+  };
+
+  const handleAnalyzeNovelPassage = async () => {
+    const text = novelText.trim();
+    if (!text) return;
+    const reqId = ++novelAiReqIdRef.current;
+    setNovelAiLoading(true);
+    setNovelAiError('');
+    try {
+      const result = await analyzeNovelPassageWithAI(text, settings);
+      if (novelAiReqIdRef.current !== reqId) return;
+      setNovelAnalysis(result);
+    } catch (err) {
+      if (novelAiReqIdRef.current !== reqId) return;
+      setNovelAiError(err instanceof Error ? err.message : 'AI 整句解析失败');
+    } finally {
+      if (novelAiReqIdRef.current === reqId) {
+        setNovelAiLoading(false);
+      }
+    }
+  };
+
+  const renderWordCard = (
+    item: {
+      entry: DictEntry;
+      surface?: string;
+      reasons?: string[];
+      savedCard?: VocabCard;
+    },
+    key: string,
+    recordOnOpen: boolean
+  ) => {
+    const isSaved = Boolean(item.savedCard);
+    const deckNames = (item.savedCard?.deckIds ?? [])
+      .map((id) => deckMap.get(id)?.name)
+      .filter(Boolean);
+    const reasons = item.reasons ?? [];
+    const surfaceHint =
+      item.surface && item.surface !== item.entry.word ? item.surface : undefined;
+
+    const handleOpen = (promoteHistory: boolean) => {
+      if (promoteHistory) {
+        onRecordHistory({
+          word: item.entry.word,
+          reading: item.entry.reading,
+          pos: item.entry.pos,
+          meaning: item.savedCard ? item.savedCard.meaning : item.entry.meaning,
+          originWord: item.savedCard?.originWord ?? item.entry.originWord,
+          originLang: item.savedCard?.originLang ?? item.entry.originLang,
+          surface: surfaceHint,
+          reasons: reasons.length > 0 ? reasons : undefined,
+        });
+      }
+      onOpenWordModal({
+        existingCard: item.savedCard,
+        initialEntry: item.entry,
+        surface: item.surface,
+        reasons: reasons.length > 0 ? reasons : undefined,
+        recordInHistory: true,
+      });
+    };
+
+    return (
+      <div
+        key={key}
+        onClick={() => handleOpen(recordOnOpen)}
+        className="rounded-2xl bg-white border border-stone-200/90 p-4 shadow-2xs hover:border-stone-300 active:scale-[0.995] transition cursor-pointer"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-baseline gap-2 flex-wrap">
+              <span className="text-lg font-bold font-jp text-[#1F2421]">
+                {item.entry.word}
+              </span>
+              {item.entry.reading && item.entry.reading !== item.entry.word && (
+                <span className="text-xs font-jp text-stone-500">
+                  [{item.entry.reading}]
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded-md bg-stone-100 text-stone-600 text-[11px] font-medium">
+                {item.entry.pos}
+              </span>
+              {surfaceHint && (
+                <span className="text-[11px] text-indigo-600 font-medium">
+                  ← {surfaceHint}
+                  {reasons.length > 0 ? `（${reasons.join('+')}）` : ''}
+                </span>
+              )}
+            </div>
+            <p className="text-sm text-stone-700 mt-1.5 leading-relaxed">
+              {item.savedCard ? item.savedCard.meaning : item.entry.meaning}
+            </p>
+            {item.savedCard?.notes && (
+              <p className="text-xs text-stone-500 mt-1 line-clamp-1">
+                备注：{item.savedCard.notes}
+              </p>
+            )}
+          </div>
+
+          <div className="flex flex-col items-end gap-2 shrink-0">
+            {isSaved ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                已收录
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleOpen(true);
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-[#C84B31] text-white hover:bg-[#b5422a] active:scale-95 transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                收录
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                speakJapanese(item.entry.word || item.entry.reading);
+              }}
+              className="p-1.5 rounded-full text-stone-400 hover:text-stone-700 hover:bg-stone-100"
+              title="朗读"
+            >
+              <Volume2 className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {isSaved && deckNames.length > 0 && (
+          <div className="flex items-center gap-1.5 mt-2 pt-2 border-t border-stone-100 flex-wrap">
+            <span className="text-[11px] text-stone-400">词库：</span>
+            {deckNames.map((name) => (
+              <span
+                key={name}
+                className="px-2 py-0.5 rounded-md bg-stone-100 text-stone-600 text-[11px]"
+              >
+                {name}
+              </span>
+            ))}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
     <div className="space-y-4">
-      {/* Top Mode Switcher & Target Deck Pill */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-        <div className="inline-flex p-1 rounded-2xl bg-stone-200/75 self-start">
-          <button
-            type="button"
-            onClick={() => setMode('word')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition ${
-              mode === 'word'
-                ? 'bg-white text-[#1F2421] shadow-sm'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            <Search className="w-3.5 h-3.5" />
-            单词查词
-          </button>
-          <button
-            type="button"
-            onClick={() => setMode('novel')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition ${
-              mode === 'novel'
-                ? 'bg-white text-[#1F2421] shadow-sm'
-                : 'text-stone-600 hover:text-stone-900'
-            }`}
-          >
-            <FileText className="w-3.5 h-3.5" />
-            粘贴小说原文
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5 text-xs text-stone-600">
-          <span>默认收录词库：</span>
-          <select
-            value={settings.defaultDeckId}
-            onChange={(e) => onSelectDefaultDeck(e.target.value)}
-            className="rounded-xl border border-stone-300 bg-white px-2.5 py-1 text-xs font-medium text-[#1F2421] focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30"
-          >
-            {decks.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.name}
-              </option>
-            ))}
-          </select>
-        </div>
+      {/* Top Mode Switcher */}
+      <div className="inline-flex p-1 rounded-2xl bg-stone-200/75">
+        <button
+          type="button"
+          onClick={() => setMode('word')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition ${
+            mode === 'word'
+              ? 'bg-white text-[#1F2421] shadow-sm'
+              : 'text-stone-600 hover:text-stone-900'
+          }`}
+        >
+          <Search className="w-3.5 h-3.5" />
+          单词查词
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode('novel')}
+          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition ${
+            mode === 'novel'
+              ? 'bg-white text-[#1F2421] shadow-sm'
+              : 'text-stone-600 hover:text-stone-900'
+          }`}
+        >
+          <FileText className="w-3.5 h-3.5" />
+          粘贴小说原文
+        </button>
       </div>
 
       {!dictReady && (
-        <div className="rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 text-xs text-amber-800">
-          正在加载离线日汉词库（约 2.2 万词条），请稍候...
+        <div className="rounded-2xl bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs text-amber-800">
+          正在加载离线词库...
         </div>
       )}
 
@@ -235,14 +414,14 @@ export const LookupView: React.FC<LookupViewProps> = ({
             <input
               type="text"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入日语汉字、假名、变形词（如 走っていた）或中文..."
+              onChange={(e) => onQueryChange(e.target.value)}
+              placeholder="输入日语单词或中文..."
               className="w-full rounded-2xl border border-stone-300 bg-white pl-10 pr-10 py-3 text-sm font-jp shadow-xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40 focus:border-[#C84B31]"
             />
             {query && (
               <button
                 type="button"
-                onClick={() => setQuery('')}
+                onClick={() => onQueryChange('')}
                 className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-full text-stone-400 hover:bg-stone-100"
               >
                 <X className="w-4 h-4" />
@@ -251,141 +430,64 @@ export const LookupView: React.FC<LookupViewProps> = ({
           </div>
 
           {!query.trim() ? (
-            <div className="rounded-2xl border border-dashed border-stone-300 bg-white/60 p-6 text-center space-y-2">
-              <BookOpen className="w-8 h-8 text-[#C84B31]/70 mx-auto" />
-              <p className="text-sm font-medium text-stone-700">
-                离线日汉词库已就绪（{dictCount.toLocaleString()} 词条）
-              </p>
-              <p className="text-xs text-stone-500 leading-relaxed">
-                支持自动识别动词/形容词变形并还原原型。<br />
-                点击结果可二次编辑中文释义，并按主题收录到不同词库。
-              </p>
-            </div>
+            lookupHistory.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-stone-300 bg-white/60 py-8 px-4 text-center space-y-2">
+                <BookOpen className="w-7 h-7 text-[#C84B31]/70 mx-auto" />
+                <p className="text-xs text-stone-500">暂无查询记录</p>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="px-1 text-xs font-medium text-stone-500">
+                  最近查询记录
+                </div>
+                {lookupHistory.map((h) => {
+                  const savedCard = findSavedCard(h.word, h.reading);
+                  return renderWordCard(
+                    {
+                      entry: {
+                        word: savedCard?.word ?? h.word,
+                        reading: savedCard?.reading ?? h.reading,
+                        pos: savedCard?.pos ?? h.pos,
+                        meaning: savedCard?.meaning ?? h.meaning,
+                        originWord: savedCard?.originWord ?? h.originWord,
+                        originLang: savedCard?.originLang ?? h.originLang,
+                      },
+                      surface: h.surface,
+                      reasons: h.reasons,
+                      savedCard,
+                    },
+                    `history-${h.key}`,
+                    false
+                  );
+                })}
+              </div>
+            )
           ) : (
             <div className="space-y-2.5">
-              {searchResults.map((item, idx) => {
-                const isSaved = Boolean(item.savedCard);
-                const deckNames = (item.savedCard?.deckIds ?? [])
-                  .map((id) => deckMap.get(id)?.name)
-                  .filter(Boolean);
-
-                return (
-                  <div
-                    key={`${item.entry.word}-${item.entry.reading}-${idx}`}
-                    onClick={() =>
-                      onOpenWordModal({
-                        existingCard: item.savedCard,
-                        initialEntry: item.entry,
-                        surface: query.trim(),
-                        reasons: item.reasons,
-                      })
-                    }
-                    className="rounded-2xl bg-white border border-stone-200/90 p-4 shadow-2xs hover:border-stone-300 active:scale-[0.995] transition cursor-pointer"
-                  >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-baseline gap-2 flex-wrap">
-                          <span className="text-lg font-bold font-jp text-[#1F2421]">
-                            {item.entry.word}
-                          </span>
-                          {item.entry.reading &&
-                            item.entry.reading !== item.entry.word && (
-                              <span className="text-xs font-jp text-stone-500">
-                                [{item.entry.reading}]
-                              </span>
-                            )}
-                          <span className="px-2 py-0.5 rounded-md bg-stone-100 text-stone-600 text-[11px] font-medium">
-                            {item.entry.pos}
-                          </span>
-                          {item.reasons.length > 0 && (
-                            <span className="text-[11px] text-indigo-600 font-medium">
-                              ← {query.trim()}（{item.reasons.join('+')}）
-                            </span>
-                          )}
-                        </div>
-                        <p className="text-sm text-stone-700 mt-1.5 leading-relaxed">
-                          {item.savedCard
-                            ? item.savedCard.meaning
-                            : item.entry.meaning}
-                        </p>
-                        {item.savedCard?.notes && (
-                          <p className="text-xs text-stone-500 mt-1 line-clamp-1">
-                            备注：{item.savedCard.notes}
-                          </p>
-                        )}
-                      </div>
-
-                      <div className="flex flex-col items-end gap-2 shrink-0">
-                        {isSaved ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            <CheckCircle2 className="w-3.5 h-3.5" />
-                            已收录
-                          </span>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenWordModal({
-                                initialEntry: item.entry,
-                                surface: query.trim(),
-                                reasons: item.reasons,
-                              });
-                            }}
-                            className="inline-flex items-center gap-1 px-3 py-1 rounded-full text-xs font-semibold bg-[#C84B31] text-white hover:bg-[#b5422a] active:scale-95 transition"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            收录
-                          </button>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            speakJapanese(item.entry.word || item.entry.reading);
-                          }}
-                          className="p-1.5 rounded-full text-stone-400 hover:text-stone-700 hover:bg-stone-100"
-                          title="朗读"
-                        >
-                          <Volume2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-
-                    {isSaved && deckNames.length > 0 && (
-                      <div className="flex items-center gap-1.5 mt-2 pt-2 border-t border-stone-100 flex-wrap">
-                        <span className="text-[11px] text-stone-400">词库：</span>
-                        {deckNames.map((name) => (
-                          <span
-                            key={name}
-                            className="px-2 py-0.5 rounded-md bg-stone-100 text-stone-600 text-[11px]"
-                          >
-                            {name}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-
-              {/* Fallback custom / AI entry action */}
-              <div className="rounded-2xl bg-stone-100/80 border border-stone-200 p-3.5 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-stone-600">
-                  {searchResults.length === 0
-                    ? `离线词库暂未找到「${query.trim()}」`
-                    : '没找到想要的词条或需要小说语境解释？'}
-                </span>
+              {/* Top AI / manual entry action */}
+              <div className="flex justify-end">
                 <button
                   type="button"
                   onClick={() => openCustomWord(query.trim())}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#22333B] text-white text-xs font-medium active:scale-95 transition"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#22333B] text-white text-xs font-medium active:scale-95 transition"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  AI 解析 / 手动收录「{query.trim()}」
+                  AI 解析 / 手动收录
                 </button>
               </div>
+
+              {searchResults.map((item, idx) =>
+                renderWordCard(
+                  {
+                    entry: item.entry,
+                    surface: query.trim(),
+                    reasons: item.reasons,
+                    savedCard: item.savedCard,
+                  },
+                  `${item.entry.word}-${item.entry.reading}-${idx}`,
+                  true
+                )
+              )}
             </div>
           )}
         </div>
@@ -394,38 +496,108 @@ export const LookupView: React.FC<LookupViewProps> = ({
       {/* NOVEL PARAGRAPH MODE */}
       {mode === 'novel' && (
         <div className="space-y-3">
-          <div className="rounded-2xl bg-white border border-stone-200/90 p-3 shadow-2xs space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-stone-500">
-                粘贴小说句子或段落（自动分词并标出已收录状态）
-              </span>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setNovelText(SAMPLE_NOVEL_TEXT)}
-                  className="text-xs text-[#C84B31] font-medium hover:underline"
-                >
-                  试一试示例句
-                </button>
-                {novelText && (
-                  <button
-                    type="button"
-                    onClick={() => setNovelText('')}
-                    className="text-xs text-stone-400 hover:text-stone-600"
-                  >
-                    清空
-                  </button>
-                )}
-              </div>
-            </div>
+          <div className="relative">
             <textarea
               rows={4}
               value={novelText}
-              onChange={(e) => setNovelText(e.target.value)}
+              onChange={(e) => {
+                resetNovelAiState();
+                setNovelText(e.target.value);
+              }}
               placeholder="在这里粘贴正在读的日语小说片段..."
-              className="w-full rounded-xl border border-stone-200 bg-[#FAF7F2]/60 p-3 text-sm font-jp leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30 focus:border-[#C84B31]"
+              className="w-full rounded-2xl border border-stone-300 bg-white p-3.5 pr-10 text-sm font-jp leading-relaxed shadow-2xs focus:outline-none focus:ring-2 focus:ring-[#C84B31]/30 focus:border-[#C84B31]"
             />
+            {novelText && (
+              <button
+                type="button"
+                onClick={() => {
+                  resetNovelAiState();
+                  setNovelText('');
+                }}
+                className="absolute right-2.5 top-2.5 p-1 rounded-full text-stone-400 hover:bg-stone-100 hover:text-stone-600"
+                aria-label="清空小说原文"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            )}
           </div>
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={handleAnalyzeNovelPassage}
+              disabled={!novelText.trim() || novelAiLoading}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-2xs active:scale-95 transition disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              {novelAiLoading ? 'AI 解析中...' : 'AI 解析整句'}
+            </button>
+          </div>
+
+          {novelAiError && (
+            <div className="rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-xs text-red-700 [overflow-wrap:anywhere]">
+              {novelAiError}
+            </div>
+          )}
+
+          {novelAnalysis && (
+            <div className="rounded-2xl bg-white border border-indigo-200/80 p-4 shadow-2xs space-y-3">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-700">
+                <Sparkles className="w-3.5 h-3.5" />
+                AI 整句解析
+              </div>
+
+              <div>
+                <span className="text-[11px] font-medium text-stone-400">
+                  中文翻译
+                </span>
+                <p className="text-sm sm:text-[15px] font-medium text-[#1F2421] mt-1 leading-relaxed whitespace-pre-line">
+                  {novelAnalysis.translation}
+                </p>
+              </div>
+
+              {novelAnalysis.breakdown.length > 0 && (
+                <div className="pt-2 border-t border-stone-100 space-y-2">
+                  <span className="text-[11px] font-medium text-stone-400">
+                    重点词汇与语法拆解
+                  </span>
+                  <div className="space-y-1.5">
+                    {novelAnalysis.breakdown.map((item, idx) => (
+                      <div
+                        key={`${item.term}-${idx}`}
+                        className="rounded-xl bg-[#FAF7F2] border border-stone-200/70 px-3 py-2 text-xs leading-relaxed"
+                      >
+                        <div className="flex items-baseline gap-1.5 flex-wrap">
+                          <span className="font-bold font-jp text-[#1F2421]">
+                            {item.term}
+                          </span>
+                          {item.reading && item.reading !== item.term && (
+                            <span className="font-jp text-stone-500">
+                              [{item.reading}]
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-stone-700 mt-0.5">
+                          {item.explanation}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {novelAnalysis.nuance && (
+                <div className="pt-2 border-t border-stone-100">
+                  <span className="text-[11px] font-medium text-stone-400">
+                    语境提示
+                  </span>
+                  <p className="text-xs text-stone-600 mt-0.5 leading-relaxed">
+                    {novelAnalysis.nuance}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
 
           {novelTokens.length > 0 && (
             <div className="rounded-2xl bg-white border border-stone-200/90 p-4 shadow-2xs space-y-3">
@@ -485,10 +657,13 @@ export const LookupView: React.FC<LookupViewProps> = ({
                               reading: saved.reading,
                               pos: saved.pos,
                               meaning: saved.meaning,
+                              originWord: saved.originWord,
+                              originLang: saved.originLang,
                             },
                             surface: tok.surface,
                             reasons: tok.deinflectionChain,
                             contextSentence: sentence,
+                            recordInHistory: true,
                           });
                         } else {
                           onOpenWordModal({
@@ -497,10 +672,13 @@ export const LookupView: React.FC<LookupViewProps> = ({
                               reading: tok.reading ?? '',
                               pos: tok.pos ?? '词汇',
                               meaning: tok.meaning ?? '',
+                              originWord: tok.originWord,
+                              originLang: tok.originLang,
                             },
                             surface: tok.surface,
                             reasons: tok.deinflectionChain,
                             contextSentence: sentence,
+                            recordInHistory: true,
                           });
                         }
                       }}
@@ -515,10 +693,6 @@ export const LookupView: React.FC<LookupViewProps> = ({
                   );
                 })}
               </div>
-
-              <p className="text-[11px] text-stone-400 pt-1">
-                提示：点击任意高亮单词即可查看释义、二次编辑并收录，还能一键把原句填进备注。
-              </p>
             </div>
           )}
         </div>

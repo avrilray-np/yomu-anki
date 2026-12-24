@@ -1,7 +1,14 @@
 import type { DictEntry } from '../types';
 import { deinflect, isPosCompatible, katakanaToHiragana } from './japanese';
 
-type RawTuple = [string, string, string, string, string[]?];
+type RawTuple = [
+  string,
+  string,
+  string,
+  string,
+  (string[] | null)?,
+  [string, string]?,
+];
 
 export interface LookupMatch {
   entry: DictEntry;
@@ -50,12 +57,16 @@ class OfflineDictionary {
       };
 
       for (let i = 0; i < raw.length; i++) {
-        const [word, reading, pos, meaning, alts] = raw[i];
+        const [word, reading, pos, meaning, alts, origin] = raw[i];
+        const originWord = origin?.[0]?.trim() || undefined;
+        const originLang = origin?.[1]?.trim() || undefined;
         const entry: DictEntry = {
           word,
           reading,
           pos,
           meaning,
+          ...(originWord ? { originWord } : {}),
+          ...(originLang ? { originLang } : {}),
           source: 'offline',
         };
         entries[i] = entry;
@@ -92,6 +103,58 @@ class OfflineDictionary {
       return this.index.get(hira) ?? [];
     }
     return [];
+  }
+
+  /**
+   * Look up loanword origin metadata for a saved word or dictionary form.
+   */
+  findOrigin(
+    word: string,
+    reading?: string
+  ): { originWord?: string; originLang?: string } | undefined {
+    const w = word.trim();
+    const r = reading?.trim() ?? '';
+    if (!w) return undefined;
+
+    const rHira = r ? katakanaToHiragana(r) : '';
+    const candidates = this.lookupExact(w);
+
+    // 1. Exact (word, normalized reading) matches take precedence;
+    //    if an exact match exists without loanword metadata (e.g. 米[こめ], でも), do not fall back.
+    const exactMatches = candidates.filter(
+      (e) =>
+        e.word === w && (!rHira || katakanaToHiragana(e.reading) === rHira)
+    );
+    if (exactMatches.length > 0) {
+      const exactLoanword = exactMatches.find(
+        (e) => e.originWord || e.originLang
+      );
+      return exactLoanword
+        ? {
+            originWord: exactLoanword.originWord,
+            originLang: exactLoanword.originLang,
+          }
+        : undefined;
+    }
+
+    // 2. For katakana queries (e.g. variant spelling パーティ vs パーティー, or コーヒー vs 珈琲[コーヒー]),
+    //    allow matching a loanword entry whose normalized reading matches (or alt-form where reading === w).
+    if (/^[ァ-ヶー・]+$/u.test(w)) {
+      const targetHira = rHira || katakanaToHiragana(w);
+      const katakanaLoanword = candidates.find(
+        (e) =>
+          (e.originWord || e.originLang) &&
+          (!rHira || katakanaToHiragana(e.reading) === targetHira || r === w)
+      );
+      if (katakanaLoanword) {
+        return {
+          originWord: katakanaLoanword.originWord,
+          originLang: katakanaLoanword.originLang,
+        };
+      }
+    }
+
+    return undefined;
   }
 
   lookupWithDeinflection(query: string): LookupMatch[] {

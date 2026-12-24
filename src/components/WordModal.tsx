@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   FolderPlus,
@@ -11,6 +11,7 @@ import {
 import type { AppSettings, Deck, DictEntry, VocabCard } from '../types';
 import { speakJapanese } from '../lib/speech';
 import { lookupWithAI } from '../lib/aiLookup';
+import { offlineDict } from '../lib/dictionary';
 import { createInitialSrs } from '../lib/srs';
 
 export interface WordModalTarget {
@@ -24,6 +25,10 @@ export interface WordModalTarget {
   reasons?: string[];
   /** Surrounding sentence from pasted novel text */
   contextSentence?: string;
+  /** Whether saving this modal should record/refresh the word in recent lookup history */
+  recordInHistory?: boolean;
+  /** Automatically trigger AI lookup when the modal opens (when AI key is configured) */
+  autoAiLookup?: boolean;
 }
 
 interface WordModalProps {
@@ -50,15 +55,81 @@ export const WordModal: React.FC<WordModalProps> = ({
   const [pos, setPos] = useState('');
   const [meaning, setMeaning] = useState('');
   const [notes, setNotes] = useState('');
+  const [originWord, setOriginWord] = useState('');
+  const [originLang, setOriginLang] = useState('');
   const [selectedDeckIds, setSelectedDeckIds] = useState<string[]>([]);
   const [newDeckName, setNewDeckName] = useState('');
   const [showNewDeckInput, setShowNewDeckInput] = useState(false);
   const [saving, setSaving] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const activeTargetRef = useRef<WordModalTarget | null>(null);
+  const aiReqIdRef = useRef(0);
+
+  const runAiLookup = async (
+    requestTarget: WordModalTarget,
+    queryWord: string
+  ) => {
+    const reqId = ++aiReqIdRef.current;
+    setErrorMsg('');
+    setAiLoading(true);
+    try {
+      const aiRes = await lookupWithAI(
+        queryWord,
+        requestTarget.contextSentence,
+        settings
+      );
+      if (
+        activeTargetRef.current !== requestTarget ||
+        aiReqIdRef.current !== reqId
+      ) {
+        return;
+      }
+      if (aiRes.word) setWord(aiRes.word);
+      if (aiRes.reading) setReading(aiRes.reading);
+      if (aiRes.pos) setPos(aiRes.pos);
+      if (aiRes.meaning) setMeaning(aiRes.meaning);
+      const resolvedWord =
+        aiRes.word ||
+        requestTarget.existingCard?.word ||
+        requestTarget.initialEntry.word ||
+        queryWord;
+      const resolvedReading =
+        aiRes.reading ||
+        requestTarget.existingCard?.reading ||
+        requestTarget.initialEntry.reading ||
+        '';
+      const dictFallback =
+        aiRes.originWord || aiRes.originLang
+          ? undefined
+          : offlineDict.findOrigin(resolvedWord, resolvedReading);
+      setOriginWord(aiRes.originWord ?? dictFallback?.originWord ?? '');
+      setOriginLang(aiRes.originLang ?? dictFallback?.originLang ?? '');
+    } catch (err) {
+      if (
+        activeTargetRef.current !== requestTarget ||
+        aiReqIdRef.current !== reqId
+      ) {
+        return;
+      }
+      setErrorMsg(err instanceof Error ? err.message : 'AI 解析失败');
+    } finally {
+      if (
+        activeTargetRef.current === requestTarget &&
+        aiReqIdRef.current === reqId
+      ) {
+        setAiLoading(false);
+      }
+    }
+  };
 
   useEffect(() => {
-    if (!target) return;
+    activeTargetRef.current = target;
+    aiReqIdRef.current += 1;
+    if (!target) {
+      setAiLoading(false);
+      return;
+    }
     const { existingCard, initialEntry } = target;
     if (existingCard) {
       setWord(existingCard.word);
@@ -66,17 +137,40 @@ export const WordModal: React.FC<WordModalProps> = ({
       setPos(existingCard.pos);
       setMeaning(existingCard.meaning);
       setNotes(existingCard.notes);
-      setSelectedDeckIds(
-        existingCard.deckIds.length > 0
-          ? existingCard.deckIds
-          : [settings.defaultDeckId]
+      const dictOrigin =
+        existingCard.originWord || existingCard.originLang
+          ? undefined
+          : offlineDict.findOrigin(existingCard.word, existingCard.reading);
+      setOriginWord(
+        existingCard.originWord ??
+          initialEntry.originWord ??
+          dictOrigin?.originWord ??
+          ''
       );
+      setOriginLang(
+        existingCard.originLang ??
+          initialEntry.originLang ??
+          dictOrigin?.originLang ??
+          ''
+      );
+      const primaryDeck =
+        existingCard.deckIds.find((id) => decks.some((d) => d.id === id)) ??
+        decks.find((d) => d.id === settings.defaultDeckId)?.id ??
+        decks[0]?.id ??
+        '';
+      setSelectedDeckIds(primaryDeck ? [primaryDeck] : []);
     } else {
       setWord(initialEntry.word);
       setReading(initialEntry.reading);
       setPos(initialEntry.pos);
       setMeaning(initialEntry.meaning);
       setNotes('');
+      const dictOrigin =
+        initialEntry.originWord || initialEntry.originLang
+          ? undefined
+          : offlineDict.findOrigin(initialEntry.word, initialEntry.reading);
+      setOriginWord(initialEntry.originWord ?? dictOrigin?.originWord ?? '');
+      setOriginLang(initialEntry.originLang ?? dictOrigin?.originLang ?? '');
       const fallbackDeck =
         decks.find((d) => d.id === settings.defaultDeckId)?.id ??
         decks[0]?.id ??
@@ -86,18 +180,25 @@ export const WordModal: React.FC<WordModalProps> = ({
     setShowNewDeckInput(false);
     setNewDeckName('');
     setErrorMsg('');
-  }, [target, decks, settings.defaultDeckId]);
+    setAiLoading(false);
+
+    if (
+      target.autoAiLookup &&
+      !target.existingCard &&
+      settings.aiApiKey.trim()
+    ) {
+      void runAiLookup(target, target.surface || initialEntry.word);
+    }
+    // Only re-initialize form fields when switching the modal target (not when decks list updates)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target]);
 
   if (!target) return null;
 
   const isSaved = Boolean(target.existingCard);
 
-  const toggleDeck = (deckId: string) => {
-    setSelectedDeckIds((prev) =>
-      prev.includes(deckId)
-        ? prev.filter((id) => id !== deckId)
-        : [...prev, deckId]
-    );
+  const selectDeck = (deckId: string) => {
+    setSelectedDeckIds([deckId]);
   };
 
   const handleQuickCreateDeck = async () => {
@@ -105,9 +206,7 @@ export const WordModal: React.FC<WordModalProps> = ({
     if (!trimmed) return;
     try {
       const created = await onCreateDeck(trimmed);
-      setSelectedDeckIds((prev) =>
-        prev.includes(created.id) ? prev : [...prev, created.id]
-      );
+      setSelectedDeckIds([created.id]);
       setNewDeckName('');
       setShowNewDeckInput(false);
     } catch (err) {
@@ -115,24 +214,8 @@ export const WordModal: React.FC<WordModalProps> = ({
     }
   };
 
-  const handleAiLookup = async () => {
-    setErrorMsg('');
-    setAiLoading(true);
-    try {
-      const aiRes = await lookupWithAI(
-        target.surface || word,
-        target.contextSentence,
-        settings
-      );
-      if (aiRes.word) setWord(aiRes.word);
-      if (aiRes.reading) setReading(aiRes.reading);
-      if (aiRes.pos) setPos(aiRes.pos);
-      if (aiRes.meaning) setMeaning(aiRes.meaning);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'AI 解析失败');
-    } finally {
-      setAiLoading(false);
-    }
+  const handleAiLookup = () => {
+    void runAiLookup(target, target.surface || word);
   };
 
   const handleInsertContext = () => {
@@ -160,6 +243,8 @@ export const WordModal: React.FC<WordModalProps> = ({
     setErrorMsg('');
     try {
       const now = Date.now();
+      const trimmedOriginWord = originWord.trim();
+      const trimmedOriginLang = originLang.trim();
       const card: VocabCard = target.existingCard
         ? {
             ...target.existingCard,
@@ -168,6 +253,8 @@ export const WordModal: React.FC<WordModalProps> = ({
             pos: pos.trim() || '词汇',
             meaning: meaning.trim(),
             notes: notes.trim(),
+            originWord: trimmedOriginWord || undefined,
+            originLang: trimmedOriginLang || undefined,
             deckIds: selectedDeckIds,
             updatedAt: now,
           }
@@ -181,6 +268,8 @@ export const WordModal: React.FC<WordModalProps> = ({
             pos: pos.trim() || '词汇',
             meaning: meaning.trim(),
             notes: notes.trim(),
+            ...(trimmedOriginWord ? { originWord: trimmedOriginWord } : {}),
+            ...(trimmedOriginLang ? { originLang: trimmedOriginLang } : {}),
             deckIds: selectedDeckIds,
             srs: createInitialSrs(now),
             createdAt: now,
@@ -216,12 +305,12 @@ export const WordModal: React.FC<WordModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-lg max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-[#FAF7F2] shadow-2xl border border-stone-200/80 p-5 pb-safe"
+        className="w-full max-w-lg max-h-[92dvh] overflow-y-auto overflow-x-hidden rounded-t-3xl sm:rounded-3xl bg-[#FAF7F2] shadow-2xl border border-stone-200/80 p-5 pb-safe"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 mb-4">
-          <div className="min-w-0">
+          <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <span
                 className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium ${
@@ -294,26 +383,24 @@ export const WordModal: React.FC<WordModalProps> = ({
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <div>
               <label className="block text-xs font-medium text-stone-500 mb-1">
-                单词（原型）
+                单词
               </label>
               <input
                 type="text"
                 value={word}
                 onChange={(e) => setWord(e.target.value)}
                 className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-jp focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40 focus:border-[#C84B31]"
-                placeholder="如：走る"
               />
             </div>
             <div>
               <label className="block text-xs font-medium text-stone-500 mb-1">
-                假名读音
+                假名
               </label>
               <input
                 type="text"
                 value={reading}
                 onChange={(e) => setReading(e.target.value)}
                 className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm font-jp focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40 focus:border-[#C84B31]"
-                placeholder="如：はしる"
               />
             </div>
             <div>
@@ -325,36 +412,40 @@ export const WordModal: React.FC<WordModalProps> = ({
                 value={pos}
                 onChange={(e) => setPos(e.target.value)}
                 className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40 focus:border-[#C84B31]"
-                placeholder="如：五段动词"
               />
             </div>
           </div>
 
-          {/* Meaning (editable!) */}
+          {/* Meaning (editable) */}
           <div>
             <label className="block text-xs font-medium text-stone-500 mb-1">
-              中文释义（可二次编辑）
+              中文释义
             </label>
             <textarea
               rows={3}
               value={meaning}
               onChange={(e) => setMeaning(e.target.value)}
               className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40 focus:border-[#C84B31]"
-              placeholder="输入或修改为你更容易记住的中文意思..."
             />
+            {(originWord || originLang) && (
+              <p className="text-xs text-stone-500 mt-1.5">
+                外来词：{originWord}
+                {originWord && originLang ? ' ' : ''}
+                {originLang ? `【${originLang}】` : ''}
+              </p>
+            )}
           </div>
 
           {/* Notes */}
           <div>
             <label className="block text-xs font-medium text-stone-500 mb-1">
-              个人备注（可记例句、语境、助记）
+              备注
             </label>
             <textarea
               rows={2}
               value={notes}
               onChange={(e) => setNotes(e.target.value)}
               className="w-full rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40 focus:border-[#C84B31]"
-              placeholder="例如：小说第3章看到的原句或用法笔记..."
             />
           </div>
 
@@ -362,7 +453,7 @@ export const WordModal: React.FC<WordModalProps> = ({
           <div>
             <div className="flex items-center justify-between mb-1.5">
               <label className="text-xs font-medium text-stone-500">
-                所属主题词库（可多选）
+                所属词库
               </label>
               <button
                 type="button"
@@ -380,7 +471,7 @@ export const WordModal: React.FC<WordModalProps> = ({
                   type="text"
                   value={newDeckName}
                   onChange={(e) => setNewDeckName(e.target.value)}
-                  placeholder="输入新主题词库名称（如：推理小说）"
+                  placeholder="词库名称"
                   className="flex-1 rounded-xl border border-stone-300 bg-white px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-[#C84B31]/40"
                 />
                 <button
@@ -400,7 +491,7 @@ export const WordModal: React.FC<WordModalProps> = ({
                   <button
                     key={deck.id}
                     type="button"
-                    onClick={() => toggleDeck(deck.id)}
+                    onClick={() => selectDeck(deck.id)}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border transition active:scale-95 ${
                       active
                         ? 'bg-[#22333B] text-white border-[#22333B]'
@@ -420,7 +511,7 @@ export const WordModal: React.FC<WordModalProps> = ({
           </div>
 
           {errorMsg && (
-            <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2">
+            <p className="text-xs text-red-600 bg-red-50 border border-red-200 rounded-xl px-3 py-2 [overflow-wrap:anywhere]">
               {errorMsg}
             </p>
           )}

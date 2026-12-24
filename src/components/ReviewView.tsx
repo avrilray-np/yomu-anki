@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Edit3,
@@ -38,6 +38,8 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
   const [queueIds, setQueueIds] = useState<string[]>([]);
   const [flipped, setFlipped] = useState(false);
   const [reviewedCount, setReviewedCount] = useState(0);
+  const [speechError, setSpeechError] = useState('');
+  const reviewSpeechEpochRef = useRef(0);
 
   const deckMap = useMemo(
     () => new Map(decks.map((d) => [d.id, d])),
@@ -83,6 +85,11 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
   }, [dueCards.length]);
 
   const currentCard = activeQueue.length > 0 ? cardMap.get(activeQueue[0]) : undefined;
+
+  useEffect(() => {
+    reviewSpeechEpochRef.current += 1;
+    setSpeechError('');
+  }, [currentCard?.id, reviewedCount]);
 
   const handleRate = async (rating: ReviewRating) => {
     if (!currentCard) return;
@@ -188,30 +195,18 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
         <div className="rounded-3xl bg-white border border-stone-200/90 p-8 text-center shadow-2xs space-y-4">
           {scopeCards.length === 0 ? (
             <>
-              <Sparkles className="w-10 h-10 text-amber-500 mx-auto" />
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-[#1F2421]">
-                  当前词库还没有单词
-                </h3>
-                <p className="text-xs text-stone-500">
-                  去「查词」页搜生词或粘贴小说原文，收录后即可在这里卡片复习。
-                </p>
-              </div>
+              <Sparkles className="w-9 h-9 text-amber-500 mx-auto" />
+              <h3 className="text-sm font-bold text-[#1F2421]">暂无单词</h3>
             </>
           ) : (
             <>
-              <CheckCircle2 className="w-11 h-11 text-emerald-600 mx-auto" />
-              <div className="space-y-1">
-                <h3 className="text-base font-bold text-[#1F2421]">
-                  {reviewedCount > 0
-                    ? `太棒了！本次已复习 ${reviewedCount} 张卡片`
-                    : '今日待复习卡片已全部清空'}
-                </h3>
-                <p className="text-xs text-stone-500">
-                  当前词库共有 {scopeCards.length} 个单词，Anki 间隔算法会在合适的时间提醒你复习。
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <CheckCircle2 className="w-10 h-10 text-emerald-600 mx-auto" />
+              <h3 className="text-base font-bold text-[#1F2421]">
+                {reviewedCount > 0
+                  ? `已完成 ${reviewedCount} 张`
+                  : '暂无待复习卡片'}
+              </h3>
+              <div className="flex flex-wrap items-center justify-center gap-2.5 pt-1">
                 <button
                   type="button"
                   onClick={startPracticeAll}
@@ -295,7 +290,7 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
             </div>
 
             {/* Card Center */}
-            <div className="py-6 text-center space-y-3">
+            <div className="my-auto py-6 text-center space-y-3">
               {(settings.showFuriganaInReview || flipped) &&
                 currentCard.reading &&
                 currentCard.reading !== currentCard.word && (
@@ -313,13 +308,24 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    speakJapanese(currentCard.word || currentCard.reading);
+                    setSpeechError('');
+                    const epoch = reviewSpeechEpochRef.current;
+                    speakJapanese(currentCard.reading || currentCard.word, {
+                      onError: (msg) => {
+                        if (reviewSpeechEpochRef.current === epoch) {
+                          setSpeechError(msg);
+                        }
+                      },
+                    });
                   }}
                   className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-stone-100 hover:bg-stone-200/80 text-stone-700 text-xs font-medium active:scale-95 transition"
                 >
                   <Volume2 className="w-3.5 h-3.5" />
                   发音朗读
                 </button>
+                {speechError && (
+                  <p className="text-[11px] text-amber-700 mt-1.5">{speechError}</p>
+                )}
               </div>
 
               {flipped && (
@@ -346,13 +352,6 @@ export const ReviewView: React.FC<ReviewViewProps> = ({
                 </div>
               )}
             </div>
-
-            {/* Card Bottom Hint */}
-            {!flipped && (
-              <p className="text-center text-xs text-stone-400">
-                点击卡片空白处或下方按钮查看释义
-              </p>
-            )}
           </div>
 
           {/* Action Buttons */}

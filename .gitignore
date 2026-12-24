@@ -1,17 +1,9 @@
-# Dependencies
-node_modules/
-
-# Build output
-dist/
+node_modules
+dist
+.cloudflare
+.wrangler
+.dev.vars*
+.env*
+*.local
 *.tsbuildinfo
-
-# Local env files
-.env
-.env.*
-!.env.example
-
-# Editor & OS files
 .DS_Store
-.vscode/
-.idea/
-*.log
